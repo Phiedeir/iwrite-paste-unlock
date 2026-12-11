@@ -188,7 +188,7 @@ await send('Page.setWebLifecycleState', { state: 'active' });
 2. **请求层**（勾选「提交时锁定为此用时」时生效）
    包装 `window.fetch` 与 `XMLHttpRequest.prototype.send`，只处理 body 为字符串且包含 `writingTime` 的请求，把 `"writingTime":N` 的 N 替换为 `max(1, floor(设定秒数 / 60))`。这一层用于兜底：组件重新挂载时会用服务端 `writingTime` 重新初始化 `ae`，仅改 state 会被覆盖。
 
-实测（2026-12-11，`taskId=TASK_ID`）：
+实测（2026-12-11，`TASK_ID` 对应的一次写作任务）：
 
 ```
 设定 1:23:45  → 页面「已用」01:23:45，fiber state = 5025
@@ -196,3 +196,79 @@ await send('Page.setWebLifecycleState', { state: 'active' });
 ```
 
 注意：**「应用」只改起点，计时会继续走**；需要提交值精确等于设定值时，请同时勾选「提交时锁定为此用时」。
+
+## 7. 提交闭环实测：服务端到底存了什么
+
+> 说明：以下为一次真实完整写作并提交的抓包结果。所有账号、学生任务、任务编号均已替换为占位符（`STUDENT_UID` / `STUDENT_TASK_ID` / `TASK_ID`），时间点用相对值表示。
+
+准备：正文 154 词（题目要求 120–180 词），通过控制面板把用时设为 `00:41:00`，然后正常点「提交」。
+
+抓到的请求 / 响应：
+
+```
+POST /api/studenttask/saveTask
+  ...&words=154&writingTime=41&savePattern=0
+← {"code":200,"msg":"ok","data":{"taskStudentId":STUDENT_TASK_ID,
+   "classId":null,"taskId":TASK_ID,"startTime":<T+8m25s>,"writingTime":41},"success":true}
+
+POST /api/studenttask/submitTask
+  ...&words=154&writingTime=41&savePattern=0
+← {"code":200,"msg":"ok","data":null,"success":true}
+```
+
+提交后回读该学生任务记录：
+
+```
+writingTime : 41
+createTime  : T+0         （首次保存时创建该记录）
+startTime   : T+8m25s     （最后一次保存/提交时刻）
+submitTime  : T+8m26s
+words       : 154
+```
+
+| 项目 | 值 |
+| --- | --- |
+| 服务端存储的 `writingTime` | **41 分钟** |
+| 服务端自己记录的时间线 `createTime → submitTime` | **8 分 26 秒** |
+| 两者差值 | 32 分钟，系统不校验、不纠正 |
+
+**这是决定性证据**：如果后端有独立计时器，它会算出 8 分钟，至少会和 41 冲突或被覆盖；实际上它原样存了 41，说明「写作用时」只有前端一个来源。
+
+补充确认：
+
+- `startTime` 每次保存都被刷新，本次与 `submitTime` 仅差 1 秒 → 它是「最后活动时间」，不是写作开始时间，无法用于计算时长
+- `submitTask` 响应 `data: null`，不回传任何时长字段
+- 展示层：教师批改表格 `{ title: "写作用时", dataIndex: "writingTime" }`；学生报告页直接渲染 `writingTime`
+
+## 8. 后台标签页 / 页面冻结对计时的影响
+
+站点没有 `visibilitychange` 监听，也没有 `document.hidden` 判断，计时器只是 `setInterval(…, 1000)`。所以「切到后台就暂停」完全是浏览器行为，不是站点主动暂停。
+
+实测三种状态：
+
+| 场景 | 墙钟经过 | 计时器增量 | 丢失 |
+| --- | --- | --- | --- |
+| 切到其他标签页（隐藏约 100 秒） | 103 s | +48 s | **−55 s** |
+| CDP 强制冻结页面 20 秒 | 22 s | +1 s | **−21 s** |
+| 前台正常操作 | 6.17 s | +6 s | 0 |
+
+Chrome 对隐藏页面的分层节流：
+
+1. 隐藏 < 5 分钟：定时器被限制到约 1 次/秒甚至更低，实测已明显变慢
+2. 隐藏 > 5 分钟：降至约 1 次/分钟（intensive throttling）
+3. 更久，或被「内存节省程序 / Tab Freeze」回收，或系统休眠：JS 完全停止
+4. 回到前台**不补算**——计时器是累加计数，不是墙上时钟差值
+
+因此这个计时器天然不准：真实写作 40 分钟，中间切几次后台，它可能只记 20 分钟。
+
+## 9. 最终结论
+
+```
+前端 setInterval 累加秒数  →  提交时 ÷60 取整  →  writingTime 字段
+        ↑ 会被浏览器节流降频                    ↓
+                                    服务端原样落库 → 教师端 / 报告页直接显示
+```
+
+- 没有任何服务端计时器、没有心跳、没有二次校验
+- 后台看到的「写作用时」100% 等于提交请求里的 `writingTime`
+- 唯一由服务端掌握的时间是 `startTime`（最后活动）与 `submitTime`（提交时刻），二者只用于记录，不参与时长计算
