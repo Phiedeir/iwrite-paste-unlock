@@ -130,7 +130,8 @@ iwrite-paste-unlock/
 ├── iwrite-unlock-console.js          # 控制台临时版
 ├── docs/
 │   ├── analysis.md                   # 新版前端限制实现分析（含定位方法）
-│   └── verification.md               # 端到端验证记录
+│   ├── verification.md               # 端到端验证记录
+│   └── timer.md                      # 写作计时器 / writingTime 实现分析
 ├── screenshots/
 │   ├── panel-expanded.png
 │   └── panel-collapsed.png
