@@ -180,4 +180,19 @@ await send('Page.setWebLifecycleState', { state: 'active' });
 
 ## 6. 与本仓库脚本的关系
 
-粘贴解锁脚本（`iwrite-paste-unlock-pro.user.js`）**不修改计时器**。它只放行 `paste/drop/dragover` 的默认行为，不触碰 `ae`、`writingTime`、不拦截 `saveTask` / `submitTask` 请求。若需要了解这两者是否互相影响：没有交集——粘贴不影响 `setInterval`，计时器也不影响粘贴。
+`iwrite-paste-unlock-pro.user.js` **v2.1.0 起提供可选的用时改写**，实现分两层：
+
+1. **显示层 / state 层**（点「应用」时生效）
+   从编辑器元素的 React fiber 上溯，找到「数字型 `memoizedState` 且带 `queue.dispatch`」的 hook——即 `ae`——直接调用 `dispatch(总秒数)`。站点页脚与面板的「已用」立刻跳到目标值，随后 `setInterval` 继续正常 +1。
+
+2. **请求层**（勾选「提交时锁定为此用时」时生效）
+   包装 `window.fetch` 与 `XMLHttpRequest.prototype.send`，只处理 body 为字符串且包含 `writingTime` 的请求，把 `"writingTime":N` 的 N 替换为 `max(1, floor(设定秒数 / 60))`。这一层用于兜底：组件重新挂载时会用服务端 `writingTime` 重新初始化 `ae`，仅改 state 会被覆盖。
+
+实测（2026-12-11，`taskId=TASK_ID`）：
+
+```
+设定 1:23:45  → 页面「已用」01:23:45，fiber state = 5025
++3 秒后       → 01:23:48（继续正常计时）
+```
+
+注意：**「应用」只改起点，计时会继续走**；需要提交值精确等于设定值时，请同时勾选「提交时锁定为此用时」。

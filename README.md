@@ -1,6 +1,6 @@
 # iWrite 粘贴解锁 Pro
 
-[![version](https://img.shields.io/badge/version-2.0.0-3E80F0)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.1.0-3E80F0)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-Tampermonkey%20%7C%20ScriptCat-yellow)]()
 
@@ -65,6 +65,10 @@ Event.prototype.preventDefault = function () {
   - 状态点 + `已解除 / 原始限制` 徽标，一键切回站点原始限制（方便对照测试）
   - 实时 `词 / 字符` 统计，口径与站点「字数」一致
   - `粘贴到光标`、`追加到末尾`、`复制全文`、`清空正文`（走原生 value setter + `input` 事件，写入能进 React state，不是只改显示）
+- **手动设定写作用时**：
+  - 面板里填 `时 : 分 : 秒` 点「应用」，站点页脚的「已用」立即跳到该值，之后照常每秒递增
+  - 勾选「提交时锁定为此用时」后，`saveTask` / `submitTask` / `autoSave` 请求体里的 `writingTime` 会被强制改写为该值（分钟），即使页面重新加载也不会被旧值覆盖
+  - 面板顶部实时显示当前「已用 HH:MM:SS」，与站点页脚同步
 - **快捷键**：`Ctrl+Shift+V` 强制粘贴（连剪贴板 API 都拿不到时兜底）、`Ctrl+Shift+U` 收起 / 展开面板
 - **SPA 兼容**：路由切换、组件重渲染后自动重新定位编辑器；非写作页自动隐藏面板
 - **旧版兼容**：若命中旧版 `/student/toSubmitTask` 页面，仍会挂 UEditor 的 `beforepaste` 钩子

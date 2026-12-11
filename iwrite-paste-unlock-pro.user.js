@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         iWrite 写作助手 · 粘贴解锁 Pro
 // @namespace    https://github.com/Phiedeir/iwrite-paste-unlock
-// @version      2.0.0
+// @version      2.1.0
 // @description  适配 iWrite 新版写作页（Umi + antd TextArea）：解除「该作业不允许复制粘贴 / 不允许拖入内容」限制，并提供与新界面风格一致的悬浮工具面板。
 // @author       Phiedeir
 // @homepageURL  https://github.com/Phiedeir/iwrite-paste-unlock
@@ -37,7 +37,7 @@
    * 0. 偏好
    * ------------------------------------------------------------------ */
   const LS_KEY = 'iwrite.pro.prefs.v1';
-  const DEFAULTS = { guard: true, mute: true, collapsed: true, x: null, y: null };
+  const DEFAULTS = { guard: true, mute: true, collapsed: true, x: null, y: null, lockTime: false, forcedSeconds: null };
   const prefs = Object.assign({}, DEFAULTS, readPrefs());
   function readPrefs() {
     try { return JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {}; } catch { return {}; }
@@ -193,6 +193,123 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * 6.5 用时控制：手动设定 时/分/秒
+   *
+   * 写作页计时器是组件内 useState(0) 的秒数，由 setInterval 每秒 +1，
+   * 提交时取 Math.max(1, Math.floor(秒 / 60)) 作为 writingTime。
+   * 这里直接通过 React fiber 上找到该 state 的 dispatch，把它设成指定秒数；
+   * 另外可选在请求层把 body 里的 writingTime 锁死，防止组件重挂载后被覆盖。
+   * ------------------------------------------------------------------ */
+  function hmsToSec(h, m, s) {
+    const H = Math.max(0, parseInt(h, 10) || 0);
+    const M = Math.max(0, parseInt(m, 10) || 0);
+    const S = Math.max(0, parseInt(s, 10) || 0);
+    return H * 3600 + M * 60 + S;
+  }
+
+  function secToParts(sec) {
+    const v = Math.max(0, Math.floor(Number(sec) || 0));
+    return { h: Math.floor(v / 3600), m: Math.floor((v % 3600) / 60), s: v % 60 };
+  }
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  // 读站点页面上的"已用 HH:MM:SS"
+  function readPageTimer() {
+    const m = (document.body.innerText || '').match(/已用\s*([0-9]{1,3}:[0-9]{2}:[0-9]{2})/);
+    return m ? m[1] : null;
+  }
+
+  // 从编辑器 fiber 上溯，找到第一个"数字型 state 且带 dispatch"的 hook —— 即计时秒数 ae
+  function findTimerDispatch() {
+    const ta = findEditor();
+    if (!ta) return null;
+    const fk = Object.keys(ta).find((k) => k.startsWith('__reactFiber$'));
+    if (!fk) return null;
+    let fiber = ta[fk], depth = 0;
+    while (fiber && depth < 30) {
+      let hook = fiber.memoizedState, hi = 0;
+      while (hook && hi < 100) {
+        if (typeof hook.memoizedState === 'number' &&
+            hook.queue && typeof hook.queue.dispatch === 'function') {
+          return hook.queue.dispatch;
+        }
+        hook = hook.next;
+        hi++;
+      }
+      fiber = fiber.return;
+      depth++;
+    }
+    return null;
+  }
+
+  function refreshTimerLabel() {
+    if (!root) return;
+    const el = root.querySelector('[data-iwp-timer]');
+    if (!el) return;
+    const t = readPageTimer();
+    if (t) el.textContent = t;
+  }
+
+  async function applyTime(h, m, s) {
+    const total = hmsToSec(h, m, s);
+    const dispatch = findTimerDispatch();
+    if (!dispatch) {
+      toast('没找到计时器，请确认在写作页并刷新后重试');
+      return;
+    }
+    const before = readPageTimer();
+    dispatch(total);
+    prefs.forcedSeconds = total;
+    savePrefs();
+    await new Promise((r) => setTimeout(r, 220));
+    const after = readPageTimer();
+    refreshTimerLabel();
+    if (after && after !== before) {
+      toast(`用时已设为 ${after}`);
+    } else if (after) {
+      toast(`计时器未响应（当前 ${after}），可再点一次或刷新页面`);
+    } else {
+      toast('已提交设置，请查看页脚用时');
+    }
+  }
+
+  // 请求层兜底：把 saveTask / submitTask / autoSave 里 body 的 writingTime 改写
+  function installTimeOverride() {
+    if (window.__iwpTimeHooked) return;
+    window.__iwpTimeHooked = true;
+
+    const rewrite = (body) => {
+      if (!prefs.lockTime || prefs.forcedSeconds == null) return body;
+      const minutes = Math.max(1, Math.floor(prefs.forcedSeconds / 60));
+      try {
+        return String(body).replace(/("writingTime"\s*:\s*)\d+/g, (all, p1) => p1 + minutes);
+      } catch { return body; }
+    };
+
+    const rawFetch = window.fetch;
+    if (typeof rawFetch === 'function') {
+      window.fetch = function (input, init) {
+        try {
+          if (init && typeof init.body === 'string' && init.body.indexOf('writingTime') >= 0) {
+            const next = Object.assign({}, init, { body: rewrite(init.body) });
+            return rawFetch.call(this, input, next);
+          }
+        } catch {}
+        return arguments.length > 1 ? rawFetch.call(this, input, init) : rawFetch.call(this, input);
+      };
+    }
+
+    const rawSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+      try {
+        if (typeof body === 'string' && body.indexOf('writingTime') >= 0) body = rewrite(body);
+      } catch {}
+      return rawSend.call(this, body);
+    };
+  }
+
+  /* ------------------------------------------------------------------ *
    * 7. 面板 UI
    * ------------------------------------------------------------------ */
   const CSS = `
@@ -210,7 +327,7 @@
   .iwp-root.iwp-off .iwp-badge{background:rgba(148,163,184,.16);color:#64748b}
   .iwp-fold{border:0;background:transparent;cursor:pointer;color:#64748b;font-size:14px;line-height:1;padding:2px 4px;border-radius:6px}
   .iwp-fold:hover{background:rgba(62,128,240,.1);color:#3E80F0}
-  .iwp-body{padding:10px 12px 12px}
+  .iwp-body{padding:10px 12px 12px;max-height:calc(100vh - 150px);overflow-y:auto}
   .iwp-stat{display:flex;align-items:baseline;gap:6px;margin-bottom:10px;color:#475569}
   .iwp-stat b{font-size:18px;color:#3E80F0;font-variant-numeric:tabular-nums}
   .iwp-stat i{font-style:normal;font-variant-numeric:tabular-nums}
@@ -224,6 +341,18 @@
   .iwp-switch{display:flex;gap:12px;margin-top:10px;color:#475569;font-size:12px}
   .iwp-switch label{display:flex;align-items:center;gap:5px;cursor:pointer}
   .iwp-switch input{accent-color:#3E80F0;cursor:pointer}
+  .iwp-timer-row{display:flex;align-items:baseline;gap:6px;margin:-4px 0 9px;color:#475569;font-size:12px}
+  .iwp-timer-row code{font-family:ui-monospace,Consolas,"Courier New",monospace;color:#3E80F0;
+    font-weight:600;letter-spacing:.5px;font-variant-numeric:tabular-nums}
+  .iwp-time{display:flex;align-items:center;gap:3px;margin-top:10px;padding-top:9px;border-top:1px dashed #e6ecf7}
+  .iwp-time-label{color:#475569;font-size:12px;flex:none;margin-right:3px}
+  .iwp-t{width:32px;border:1px solid #dbe4f5;border-radius:7px;padding:4px 1px;text-align:center;
+    font-family:inherit;font-size:12px;color:#1f2a37;background:#fff;font-variant-numeric:tabular-nums}
+  .iwp-t:focus{outline:none;border-color:#3E80F0;box-shadow:0 0 0 2px rgba(62,128,240,.14)}
+  .iwp-colon{color:#94a3b8;font-size:11px}
+  .iwp-time .iwp-btn{padding:5px 9px;font-size:12px;flex:none;margin-left:auto}
+  .iwp-lock{display:flex;align-items:center;gap:5px;margin-top:7px;color:#475569;font-size:12px;cursor:pointer}
+  .iwp-lock input{accent-color:#3E80F0;cursor:pointer}
   .iwp-tip{margin-top:9px;padding-top:8px;border-top:1px dashed #e6ecf7;color:#94a3b8;font-size:11px;line-height:1.5}
   .iwp-root.iwp-collapsed{width:auto}
   .iwp-root.iwp-collapsed .iwp-body{display:none}
@@ -271,12 +400,23 @@
       </div>
       <div class="iwp-body">
         <div class="iwp-stat"><b data-iwp-words>0</b><span>词</span><i data-iwp-chars>0</i><span>字符</span></div>
+        <div class="iwp-timer-row"><span>已用</span><code data-iwp-timer>00:00:00</code></div>
         <div class="iwp-grid">
           <button class="iwp-btn iwp-primary" data-act="paste">粘贴到光标</button>
           <button class="iwp-btn" data-act="append">追加到末尾</button>
           <button class="iwp-btn" data-act="copy">复制全文</button>
           <button class="iwp-btn" data-act="clear">清空正文</button>
         </div>
+        <div class="iwp-time">
+          <span class="iwp-time-label">设定</span>
+          <input class="iwp-t" data-t="h" inputmode="numeric" maxlength="3" placeholder="时" title="时">
+          <span class="iwp-colon">:</span>
+          <input class="iwp-t" data-t="m" inputmode="numeric" maxlength="2" placeholder="分" title="分">
+          <span class="iwp-colon">:</span>
+          <input class="iwp-t" data-t="s" inputmode="numeric" maxlength="2" placeholder="秒" title="秒">
+          <button class="iwp-btn iwp-primary" data-act="applyTime">应用</button>
+        </div>
+        <label class="iwp-lock"><input type="checkbox" data-act="lock"> 提交时锁定为此用时</label>
         <div class="iwp-switch">
           <label><input type="checkbox" data-act="guard"> 解除限制</label>
           <label><input type="checkbox" data-act="mute"> 静音提示</label>
@@ -298,7 +438,7 @@
       root.style.top = prefs.y + 'px';
     } else {
       root.style.right = '20px';
-      root.style.bottom = '160px';
+      root.style.bottom = '210px';
     }
 
     // 事件
@@ -326,6 +466,26 @@
       savePrefs();
       toast(prefs.mute ? '已静音站点提示' : '站点提示已恢复');
     });
+
+    root.querySelector('[data-act="applyTime"]').addEventListener('click', () => {
+      const get = (k) => (root.querySelector(`[data-t="${k}"]`) || {}).value || '';
+      applyTime(get('h'), get('m'), get('s'));
+    });
+
+    const lockBox = root.querySelector('[data-act="lock"]');
+    lockBox.checked = !!prefs.lockTime;
+    lockBox.addEventListener('change', (e) => {
+      prefs.lockTime = e.target.checked;
+      savePrefs();
+      toast(prefs.lockTime ? '提交时将锁定为设定用时' : '已取消用时锁定');
+    });
+
+    if (prefs.forcedSeconds != null) {
+      const p = secToParts(prefs.forcedSeconds);
+      root.querySelector('[data-t="h"]').value = p.h || '';
+      root.querySelector('[data-t="m"]').value = p.m || '';
+      root.querySelector('[data-t="s"]').value = p.s || '';
+    }
 
     enableDrag();
   }
@@ -475,8 +635,11 @@
   function start() {
     startToastMute();
     legacyUEditorHook();
+    installTimeOverride();
     bindHotkeys();
     ensureMounted();
+    refreshTimerLabel();
+    setInterval(refreshTimerLabel, 1000);
     const mo = new MutationObserver(() => ensureMounted());
     mo.observe(document.documentElement, { childList: true, subtree: true });
     setInterval(ensureMounted, 1200);   // 兜底：路由切换 / 框架重渲染
